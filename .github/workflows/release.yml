@@ -1,0 +1,243 @@
+# Release: push a version tag (v1.2.0) on a commit of main that CI has built.
+#   1. Find that commit's image in ECR "candidate" and wait for its Amazon Inspector scan.
+#   2. If the scan found any CRITICAL vulnerability, stop: nothing is released or deployed.
+#   3. Copy the same image (same digest) to ECR "release" as 1.2.0; ECR signs it with AWS Signer.
+#   4. Create a GitHub Release, and open a pull request in eks-platform-gitops that sets 1.2.0 and
+#      the digest in the dev overlay. It merges without a review (no code owner for that folder),
+#      and Argo CD deploys it.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# One release at a time, so two pull requests never change the dev overlay at once.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-northeast-1
+  CANDIDATE_REPOSITORY: k8slab01-dev/candidate/sample-web-app
+  RELEASE_REPOSITORY: k8slab01-dev/release/sample-web-app
+  GITOPS_REPOSITORY: eks-platform-gitops
+  OVERLAY: manifests/sample-web-app/overlays/dev/kustomization.yaml
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the GitHub Release
+      id-token: write # the OIDC token AWS trusts
+    steps:
+      - name: Check the tag
+        id: version
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME is not a version like v1.2.0."
+            exit 1
+          fi
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # all of main's history, for the next check
+          persist-credentials: false
+
+      - name: Check the tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME points at a commit that isn't on main. Tag a commit of main."
+            exit 1
+          fi
+
+      # Short-lived AWS credentials for the "release" role. Its trust policy accepts only v* tags
+      # of this repository.
+      - name: Get AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_RELEASE_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+
+      - name: Find the image CI built from this commit
+        id: candidate
+        run: |
+          if ! digest=$(aws ecr describe-images --repository-name "$CANDIDATE_REPOSITORY" \
+              --image-ids imageTag="$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text); then
+            echo "::error::No image for commit $GITHUB_SHA in $CANDIDATE_REPOSITORY. Tag a commit that the CI workflow built."
+            exit 1
+          fi
+          echo "Candidate image: $CANDIDATE_REPOSITORY@$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the Inspector scan, and stop on critical findings
+        env:
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: |
+          findings() { # $1: what to read, $2: output format (text unless given)
+            aws ecr describe-image-scan-findings --repository-name "$CANDIDATE_REPOSITORY" \
+              --image-id imageDigest="$DIGEST" --no-paginate --query "$1" --output "${2:-text}"
+          }
+          for attempt in $(seq 1 60); do
+            status=$(findings 'imageScanStatus.status') || status="NOT_STARTED"
+            case "$status" in
+              ACTIVE|COMPLETE) break ;;
+              NOT_STARTED|PENDING|IN_PROGRESS) echo "Scan: $status (attempt $attempt), waiting 10 seconds"; sleep 10 ;;
+              *) echo "::error::The scan can't be used: $status"; exit 1 ;;
+            esac
+          done
+          if [[ "$status" != "ACTIVE" && "$status" != "COMPLETE" ]]; then
+            echo "::error::The scan didn't finish in 10 minutes. Re-run this workflow later."
+            exit 1
+          fi
+
+          counts=$(findings 'imageScanFindings.findingSeverityCounts' json)
+          echo "Findings by severity: $counts"
+          critical=$(findings 'imageScanFindings.findingSeverityCounts.CRITICAL')
+          { echo "### Inspector scan"; echo "Findings by severity: \`$counts\`"; } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$critical" != "None" && "$critical" -gt 0 ]]; then
+            echo "::error::$critical critical vulnerabilities. Nothing is released. Fix them, push to main, and tag the new commit."
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # A copy with one source is a "carbon copy": same manifest, so the same digest. The release
+      # repository's tags are immutable, so a re-run only checks the copy that is already there.
+      - name: Copy the image to release (ECR signs it)
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          released() {
+            aws ecr describe-images --repository-name "$RELEASE_REPOSITORY" \
+              --image-ids imageTag="$VERSION" --query 'imageDetails[0].imageDigest' --output text 2>/dev/null
+          }
+          if existing=$(released); then
+            echo "$RELEASE_REPOSITORY:$VERSION already exists: $existing"
+          else
+            docker buildx imagetools create \
+              --tag "$REGISTRY/$RELEASE_REPOSITORY:$VERSION" \
+              "$REGISTRY/$CANDIDATE_REPOSITORY@$DIGEST"
+            existing=$(released)
+          fi
+          if [[ "$existing" != "$DIGEST" ]]; then
+            echo "::error::$RELEASE_REPOSITORY:$VERSION has digest $existing, not $DIGEST. A version can't be released twice with different content."
+            exit 1
+          fi
+
+      - name: Wait for the signature
+        env:
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: |
+          signing() {
+            aws ecr describe-image-signing-status --repository-name "$RELEASE_REPOSITORY" \
+              --image-id imageDigest="$DIGEST" --query "signingStatuses[0].$1" --output text
+          }
+          for attempt in $(seq 1 30); do
+            status=$(signing status) || status="NOT_STARTED"
+            case "$status" in
+              COMPLETE) echo "Signed by ECR with AWS Signer"; exit 0 ;;
+              FAILED) echo "::error::Signing failed: $(signing failureReason)"; exit 1 ;;
+              *) echo "Signing: $status (attempt $attempt), waiting 10 seconds"; sleep 10 ;;
+            esac
+          done
+          echo "::error::The image wasn't signed within 5 minutes."
+          exit 1
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists"
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file - <<EOF
+          Image: \`$RELEASE_REPOSITORY:$VERSION\`
+          Digest: \`$DIGEST\`
+
+          Built from commit $GITHUB_SHA, scanned by Amazon Inspector (no critical findings), and
+          signed by ECR with AWS Signer. Deployed to dev through eks-platform-gitops.
+          EOF
+
+      # ---- The pull request in the GitOps repository ----
+      # A one-hour token from the GitHub App, valid only for eks-platform-gitops.
+      - name: Get a GitHub App token for the GitOps repository
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.GITOPS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ env.GITOPS_REPOSITORY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/${{ env.GITOPS_REPOSITORY }}
+          token: ${{ steps.app.outputs.token }}
+          path: gitops
+
+      # yq (preinstalled on GitHub's runners) edits only these two values and keeps the comments.
+      - name: Set the version and digest in the dev overlay
+        working-directory: gitops
+        env:
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          yq -i '.images = [{"name": "sample-web-app", "newTag": strenv(VERSION), "digest": strenv(DIGEST)}]
+            | .images[0].newTag style="double"' "$OVERLAY"
+          yq -i '(.configMapGenerator[] | select(.name == "sample-web-app-settings") | .literals[]
+            | select(test("^APP_VERSION="))) = "APP_VERSION=" + strenv(VERSION)' "$OVERLAY"
+          git diff
+          # Check the result before anyone else sees it: the overlay still builds, with the new
+          # image and version.
+          rendered=$(kubectl kustomize "$(dirname "$OVERLAY")")
+          grep -q "image: sample-web-app:$VERSION@$DIGEST" <<<"$rendered"
+          grep -q "APP_VERSION: $VERSION" <<<"$rendered"
+
+      - name: Open the pull request and merge it
+        working-directory: gitops
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: |
+          if git diff --quiet; then
+            echo "dev already runs $VERSION: nothing to change"
+            exit 0
+          fi
+          repo="$GITHUB_REPOSITORY_OWNER/$GITOPS_REPOSITORY"
+          branch="release/dev-sample-web-app-$VERSION"
+
+          # Commit as the App's bot user.
+          user_id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${user_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+
+          pr=$(gh pr list --repo "$repo" --head "$branch" --state open --json url --jq '.[0].url')
+          if [[ -z "$pr" ]]; then
+            git switch -c "$branch"
+            git commit -a -m "chore(dev): deploy sample-web-app $VERSION" \
+              -m "Image digest $DIGEST, released from $GITHUB_REPOSITORY $GITHUB_REF_NAME ($GITHUB_SHA)."
+            git push origin "$branch"
+            pr=$(gh pr create --repo "$repo" --base main --head "$branch" \
+              --title "Deploy sample-web-app $VERSION to dev" \
+              --body "Released by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID: version \`$VERSION\`, digest \`$DIGEST\`. Scanned by Amazon Inspector, signed by ECR with AWS Signer.")
+          fi
+          echo "Pull request: $pr"
+          gh pr merge "$pr" --squash --delete-branch
+          { echo "### Deployed to dev through GitOps"; echo "$pr (merged). Argo CD syncs it within about 3 minutes."; } >> "$GITHUB_STEP_SUMMARY"

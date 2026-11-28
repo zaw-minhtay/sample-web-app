@@ -1,0 +1,12 @@
+# Build output
+target/
+
+# Editors and macOS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Never commit credentials
+.env
+*.pem
