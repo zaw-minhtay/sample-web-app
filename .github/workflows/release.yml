@@ -199,7 +199,7 @@ jobs:
         run: |
           yq -i '.images = [{"name": "sample-web-app", "newTag": strenv(VERSION), "digest": strenv(DIGEST)}]
             | .images[0].newTag style="double"' "$OVERLAY"
-          yq -i '(.configMapGenerator[] | select(.name == "sample-web-app-settings") | .literals[]
+          yq -i '(.configMapGenerator[] | select(.name == "cm-sample-web-app") | .literals[]
             | select(test("^APP_VERSION="))) = "APP_VERSION=" + strenv(VERSION)' "$OVERLAY"
           git diff
           # Check the result before anyone else sees it: the overlay still builds, with the new
